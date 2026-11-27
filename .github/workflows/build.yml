@@ -4,38 +4,45 @@ name: Build ScreenWatch APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 20
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 17
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
+          accept-android-sdk-licenses: true
 
-      - name: Install and create Android project
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Install Android packages
         run: |
-          npm install
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Install dependencies
+        run: npm install
+
+      - name: Prepare Capacitor
+        run: |
           mkdir -p www
           cp index.html www/index.html
 
@@ -50,127 +57,106 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Add native Android detection
-        shell: bash
+      - name: Configure Android project
+        run: |
+          sed -i 's/compileSdkVersion = .*/compileSdkVersion = 35/' android/variables.gradle
+          sed -i 's/targetSdkVersion = .*/targetSdkVersion = 35/' android/variables.gradle
+
+      - name: Add ScreenWatch native activity
         run: |
           mkdir -p android/app/src/main/java/com/screenwatch/app
 
           cat > android/app/src/main/java/com/screenwatch/app/MainActivity.java <<'EOF'
           package com.screenwatch.app;
 
+          import android.os.Bundle;
           import android.os.Build;
           import android.view.WindowManager;
           import android.app.Activity;
-          import com.getcapacitor.BridgeActivity;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.JavascriptInterface;
+          import android.content.pm.PackageManager;
+          import java.util.concurrent.Executor;
           import java.util.function.Consumer;
+
+          import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
 
-              private Activity.ScreenCaptureCallback captureCallback;
-              private Consumer<Integer> recordingCallback;
+              private WebView webView;
+              private final Handler handler = new Handler(Looper.getMainLooper());
 
-              private void sendEvent(String name, String detail) {
-                  if (bridge != null && bridge.getWebView() != null) {
-                      String js = "window.dispatchEvent(new CustomEvent('" + name + "',{detail:" + detail + "}));";
-                      runOnUiThread(() ->
-                          bridge.getWebView().evaluateJavascript(js, null)
-                      );
-                  }
+              private void sendEvent(String event, String data) {
+                  handler.post(() -> {
+                      if (webView != null) {
+                          String js = "window.ScreenWatchNative && window.ScreenWatchNative("
+                              + "'" + event + "',"
+                              + data
+                              + ");";
+                          webView.evaluateJavascript(js, null);
+                      }
+                  });
               }
 
               @Override
-              public void onStart() {
-                  super.onStart();
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  webView = getBridge().getWebView();
 
                   if (Build.VERSION.SDK_INT >= 34) {
-                      try {
-                          captureCallback = () ->
-                              sendEvent("nativeScreenshot", "{}");
-
-                          registerScreenCaptureCallback(
-                              getMainExecutor(),
-                              captureCallback
-                          );
-
-                          sendEvent(
-                              "nativeMonitorStatus",
-                              "{\"message\":\"Screenshot monitoring active\"}"
-                          );
-                      } catch (Exception e) {
-                          sendEvent("nativeMonitorStatus",
-                              "{\"message\":\"Screenshot monitoring unavailable\"}");
-                      }
+                      getWindow().getDecorView().post(() -> {
+                          registerScreenCaptureCallback();
+                      });
                   }
 
                   if (Build.VERSION.SDK_INT >= 35) {
+                      registerScreenRecordingCallback();
+                  }
+              }
+
+              private void registerScreenCaptureCallback() {
+                  if (Build.VERSION.SDK_INT >= 34) {
                       try {
-                          recordingCallback = state -> {
-                              boolean active =
-                                  state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE;
-
-                              sendEvent(
-                                  "nativeRecording",
-                                  "{\"active\":" + active + "}"
-                              );
-                          };
-
-                          int initial =
-                              getWindowManager().addScreenRecordingCallback(
-                                  getMainExecutor(),
-                                  recordingCallback
-                              );
-
-                          recordingCallback.accept(initial);
-
+                          registerScreenCaptureCallback(
+                              getMainExecutor(),
+                              () -> sendEvent("screenshot", "{}")
+                          );
                       } catch (Exception e) {
-                          sendEvent("nativeMonitorStatus",
-                              "{\"message\":\"Recording monitoring unavailable\"}");
+                          e.printStackTrace();
                       }
                   }
               }
 
-              @Override
-              public void onStop() {
-                  if (Build.VERSION.SDK_INT >= 34 &&
-                      captureCallback != null) {
+              private void registerScreenRecordingCallback() {
+                  if (Build.VERSION.SDK_INT >= 35) {
                       try {
-                          unregisterScreenCaptureCallback(captureCallback);
-                      } catch (Exception ignored) {}
-                      captureCallback = null;
-                  }
-
-                  if (Build.VERSION.SDK_INT >= 35 &&
-                      recordingCallback != null) {
-                      try {
-                          getWindowManager().removeScreenRecordingCallback(
-                              recordingCallback
+                          getWindowManager().addScreenRecordingCallback(
+                              getMainExecutor(),
+                              state -> {
+                                  if (state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE) {
+                                      sendEvent("recording", "{\"active\":true}");
+                                  } else {
+                                      sendEvent("recording", "{\"active\":false}");
+                                  }
+                              }
                           );
-                      } catch (Exception ignored) {}
-                      recordingCallback = null;
+                      } catch (Exception e) {
+                          e.printStackTrace();
+                      }
                   }
-
-                  super.onStop();
               }
           }
           EOF
 
-          python3 - <<'PY'
-          from pathlib import Path
+      - name: Add Android permissions
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
 
-          p = Path("android/app/src/main/AndroidManifest.xml")
-          s = p.read_text()
-
-          perms = (
-              '    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />\n'
-              '    <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />\n'
-          )
-
-          s = s.replace("<application", perms + "    <application", 1)
-          p.write_text(s)
-          PY
-
-          sed -i 's/compileSdkVersion = [0-9]*/compileSdkVersion = 35/' android/variables.gradle
-          sed -i 's/targetSdkVersion = [0-9]*/targetSdkVersion = 35/' android/variables.gradle
+          sed -i '/<application/i\    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />\n    <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />' "$MANIFEST"
 
       - name: Build APK
         run: |
@@ -181,6 +167,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ScreenWatch-debug-apk
+          name: ScreenWatch-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
