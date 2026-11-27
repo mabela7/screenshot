@@ -20,13 +20,13 @@ jobs:
         with:
           node-version: 20
 
+      # Capacitor Android requires Java 21 in this build.
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
-      # Avoid interactive licence prompts during SDK setup.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -36,7 +36,7 @@ jobs:
       - name: Accept Android SDK licenses
         shell: bash
         run: |
-          sdkmanager --licenses < <(yes)
+          printf 'y\n%.0s' {1..100} | sdkmanager --licenses
 
       - name: Install Android SDK packages
         run: |
@@ -86,6 +86,8 @@ jobs:
           public class MainActivity extends BridgeActivity {
 
               private WebView webView;
+              private boolean screenshotRegistered = false;
+              private boolean recordingRegistered = false;
 
               private final Activity.ScreenCaptureCallback captureCallback =
                   () -> sendEvent("screenshot", "{}");
@@ -114,7 +116,6 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-
                   webView = getBridge().getWebView();
               }
 
@@ -122,18 +123,19 @@ jobs:
               public void onStart() {
                   super.onStart();
 
-                  if (Build.VERSION.SDK_INT >= 34) {
+                  if (Build.VERSION.SDK_INT >= 34 && !screenshotRegistered) {
                       try {
                           registerScreenCaptureCallback(
                               getMainExecutor(),
                               captureCallback
                           );
+                          screenshotRegistered = true;
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
                   }
 
-                  if (Build.VERSION.SDK_INT >= 35) {
+                  if (Build.VERSION.SDK_INT >= 35 && !recordingRegistered) {
                       try {
                           int initialState =
                               getWindowManager().addScreenRecordingCallback(
@@ -141,7 +143,9 @@ jobs:
                                   recordingCallback
                               );
 
+                          recordingRegistered = true;
                           recordingCallback.accept(initialState);
+
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
@@ -150,19 +154,21 @@ jobs:
 
               @Override
               public void onStop() {
-                  if (Build.VERSION.SDK_INT >= 34) {
+                  if (Build.VERSION.SDK_INT >= 34 && screenshotRegistered) {
                       try {
                           unregisterScreenCaptureCallback(captureCallback);
+                          screenshotRegistered = false;
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
                   }
 
-                  if (Build.VERSION.SDK_INT >= 35) {
+                  if (Build.VERSION.SDK_INT >= 35 && recordingRegistered) {
                       try {
                           getWindowManager().removeScreenRecordingCallback(
                               recordingCallback
                           );
+                          recordingRegistered = false;
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
@@ -178,6 +184,11 @@ jobs:
           MANIFEST="android/app/src/main/AndroidManifest.xml"
 
           sed -i '/<application/i\    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />\n    <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />' "$MANIFEST"
+
+      - name: Verify Java version
+        run: |
+          java -version
+          javac -version
 
       - name: Build APK
         run: |
