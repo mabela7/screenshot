@@ -26,15 +26,19 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # Avoid interactive licence prompts during SDK setup.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          accept-android-sdk-licenses: true
+          accept-android-sdk-licenses: false
+          packages: ''
 
-      - name: Accept Android licenses
-        run: yes | sdkmanager --licenses
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          sdkmanager --licenses < <(yes)
 
-      - name: Install Android packages
+      - name: Install Android SDK packages
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
@@ -57,12 +61,12 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure Android project
+      - name: Configure Android SDK versions
         run: |
           sed -i 's/compileSdkVersion = .*/compileSdkVersion = 35/' android/variables.gradle
           sed -i 's/targetSdkVersion = .*/targetSdkVersion = 35/' android/variables.gradle
 
-      - name: Add ScreenWatch native activity
+      - name: Create native screenshot and recording detector
         run: |
           mkdir -p android/app/src/main/java/com/screenwatch/app
 
@@ -71,31 +75,37 @@ jobs:
 
           import android.os.Bundle;
           import android.os.Build;
-          import android.view.WindowManager;
           import android.app.Activity;
-          import android.os.Handler;
-          import android.os.Looper;
+          import android.view.WindowManager;
           import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-          import android.webkit.JavascriptInterface;
-          import android.content.pm.PackageManager;
-          import java.util.concurrent.Executor;
-          import java.util.function.Consumer;
 
           import com.getcapacitor.BridgeActivity;
+
+          import java.util.function.Consumer;
 
           public class MainActivity extends BridgeActivity {
 
               private WebView webView;
-              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Activity.ScreenCaptureCallback captureCallback =
+                  () -> sendEvent("screenshot", "{}");
+
+              private final Consumer<Integer> recordingCallback = state -> {
+                  if (state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE) {
+                      sendEvent("recording", "{\"active\":true}");
+                  } else {
+                      sendEvent("recording", "{\"active\":false}");
+                  }
+              };
 
               private void sendEvent(String event, String data) {
-                  handler.post(() -> {
+                  runOnUiThread(() -> {
                       if (webView != null) {
-                          String js = "window.ScreenWatchNative && window.ScreenWatchNative("
-                              + "'" + event + "',"
-                              + data
-                              + ");";
+                          String js =
+                              "window.ScreenWatchNative && " +
+                              "window.ScreenWatchNative('" + event + "'," +
+                              data + ");";
+
                           webView.evaluateJavascript(js, null);
                       }
                   });
@@ -106,48 +116,59 @@ jobs:
                   super.onCreate(savedInstanceState);
 
                   webView = getBridge().getWebView();
-
-                  if (Build.VERSION.SDK_INT >= 34) {
-                      getWindow().getDecorView().post(() -> {
-                          registerScreenCaptureCallback();
-                      });
-                  }
-
-                  if (Build.VERSION.SDK_INT >= 35) {
-                      registerScreenRecordingCallback();
-                  }
               }
 
-              private void registerScreenCaptureCallback() {
+              @Override
+              public void onStart() {
+                  super.onStart();
+
                   if (Build.VERSION.SDK_INT >= 34) {
                       try {
                           registerScreenCaptureCallback(
                               getMainExecutor(),
-                              () -> sendEvent("screenshot", "{}")
+                              captureCallback
                           );
+                      } catch (Exception e) {
+                          e.printStackTrace();
+                      }
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 35) {
+                      try {
+                          int initialState =
+                              getWindowManager().addScreenRecordingCallback(
+                                  getMainExecutor(),
+                                  recordingCallback
+                              );
+
+                          recordingCallback.accept(initialState);
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
                   }
               }
 
-              private void registerScreenRecordingCallback() {
+              @Override
+              public void onStop() {
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      try {
+                          unregisterScreenCaptureCallback(captureCallback);
+                      } catch (Exception e) {
+                          e.printStackTrace();
+                      }
+                  }
+
                   if (Build.VERSION.SDK_INT >= 35) {
                       try {
-                          getWindowManager().addScreenRecordingCallback(
-                              getMainExecutor(),
-                              state -> {
-                                  if (state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE) {
-                                      sendEvent("recording", "{\"active\":true}");
-                                  } else {
-                                      sendEvent("recording", "{\"active\":false}");
-                                  }
-                              }
+                          getWindowManager().removeScreenRecordingCallback(
+                              recordingCallback
                           );
                       } catch (Exception e) {
                           e.printStackTrace();
                       }
                   }
+
+                  super.onStop();
               }
           }
           EOF
